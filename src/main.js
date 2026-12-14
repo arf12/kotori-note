@@ -102,12 +102,16 @@ function reset() {
 }
 function settings(root) {
   root.innerHTML = `<div class="page-title"><h1>設定</h1></div>
+    <div class="stack">
     <section class="card settings-card"><h2>データ管理</h2>
     <p class="muted">記録はこのブラウザーに保存されます。JSONで書き出して、あとから読み込めます。</p>
     ${button(`${icon('download')}データを書き出す`, 'settings-export')}
     ${button(`${icon('upload')}データを読み込む`, 'settings-import')}
     ${button(`${icon('refresh')}サンプルデータに戻す`, 'settings-reset')}
-    ${button(`${icon('trash')}全データ削除`, 'settings-clear', 'button danger')}</section>`;
+    ${button(`${icon('trash')}全データ削除`, 'settings-clear', 'button danger')}</section>
+    <section class="card settings-card"><h2>スマホのホーム画面に追加する</h2>
+    <p class="muted">iPhoneのSafariで開く → 共有ボタンをタップ → 「ホーム画面に追加」を選ぶ</p></section>
+    </div>`;
   on('[data-testid="settings-export"]', 'click', () => download(JSON.stringify(getData(), null, 2), 'application/json', `kotori-note-${iso()}.json`), root);
   on('[data-testid="settings-import"]', 'click', () => {
     const panel = sheet('データを読み込む', `<form><label>ことりノートのJSONファイル<input type="file" required accept=".json,application/json" data-testid="settings-file"></label><p class="muted">読み込むと現在のデータが置き換わります。</p><p class="form-error" role="alert"></p>${submit('置き換える', 'settings-import-submit')}</form>`);
@@ -167,3 +171,13 @@ setInterval(() => {
   }
   if (view.page === 'home') tickHome(screen);
 }, 1000);
+
+if (location.protocol === 'http:' || location.protocol === 'https:') {
+  // Browsers can only fetch the manifest from a web origin.
+  document.head.append($('#pwa-manifest').content.cloneNode(true));
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }, { once: true });
+  }
+}

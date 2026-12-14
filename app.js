@@ -1553,12 +1553,16 @@
   }
   function settings(root) {
     root.innerHTML = `<div class="page-title"><h1>\u8A2D\u5B9A</h1></div>
+    <div class="stack">
     <section class="card settings-card"><h2>\u30C7\u30FC\u30BF\u7BA1\u7406</h2>
     <p class="muted">\u8A18\u9332\u306F\u3053\u306E\u30D6\u30E9\u30A6\u30B6\u30FC\u306B\u4FDD\u5B58\u3055\u308C\u307E\u3059\u3002JSON\u3067\u66F8\u304D\u51FA\u3057\u3066\u3001\u3042\u3068\u304B\u3089\u8AAD\u307F\u8FBC\u3081\u307E\u3059\u3002</p>
     ${button(`${icon("download")}\u30C7\u30FC\u30BF\u3092\u66F8\u304D\u51FA\u3059`, "settings-export")}
     ${button(`${icon("upload")}\u30C7\u30FC\u30BF\u3092\u8AAD\u307F\u8FBC\u3080`, "settings-import")}
     ${button(`${icon("refresh")}\u30B5\u30F3\u30D7\u30EB\u30C7\u30FC\u30BF\u306B\u623B\u3059`, "settings-reset")}
-    ${button(`${icon("trash")}\u5168\u30C7\u30FC\u30BF\u524A\u9664`, "settings-clear", "button danger")}</section>`;
+    ${button(`${icon("trash")}\u5168\u30C7\u30FC\u30BF\u524A\u9664`, "settings-clear", "button danger")}</section>
+    <section class="card settings-card"><h2>\u30B9\u30DE\u30DB\u306E\u30DB\u30FC\u30E0\u753B\u9762\u306B\u8FFD\u52A0\u3059\u308B</h2>
+    <p class="muted">iPhone\u306ESafari\u3067\u958B\u304F \u2192 \u5171\u6709\u30DC\u30BF\u30F3\u3092\u30BF\u30C3\u30D7 \u2192 \u300C\u30DB\u30FC\u30E0\u753B\u9762\u306B\u8FFD\u52A0\u300D\u3092\u9078\u3076</p></section>
+    </div>`;
     on('[data-testid="settings-export"]', "click", () => download(JSON.stringify(getData(), null, 2), "application/json", `kotori-note-${iso()}.json`), root);
     on('[data-testid="settings-import"]', "click", () => {
       const panel = sheet("\u30C7\u30FC\u30BF\u3092\u8AAD\u307F\u8FBC\u3080", `<form><label>\u3053\u3068\u308A\u30CE\u30FC\u30C8\u306EJSON\u30D5\u30A1\u30A4\u30EB<input type="file" required accept=".json,application/json" data-testid="settings-file"></label><p class="muted">\u8AAD\u307F\u8FBC\u3080\u3068\u73FE\u5728\u306E\u30C7\u30FC\u30BF\u304C\u7F6E\u304D\u63DB\u308F\u308A\u307E\u3059\u3002</p><p class="form-error" role="alert"></p>${submit("\u7F6E\u304D\u63DB\u3048\u308B", "settings-import-submit")}</form>`);
@@ -1617,4 +1621,13 @@
     }
     if (view.page === "home") tickHome(screen);
   }, 1e3);
+  if (location.protocol === "http:" || location.protocol === "https:") {
+    document.head.append($("#pwa-manifest").content.cloneNode(true));
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./sw.js").catch(() => {
+        });
+      }, { once: true });
+    }
+  }
 })();

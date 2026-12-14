@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -12,12 +13,79 @@ const url = new URL('../index.html', import.meta.url).href;
 const output = join(root, 'screenshots');
 const executable = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 
+async function checkPwaFiles() {
+  const read = (file) => readFile(join(root, file), 'utf8');
+  const [html, manifestText, worker] = await Promise.all(['index.html', 'manifest.webmanifest', 'sw.js'].map(read));
+  const { icons, ...manifest } = JSON.parse(manifestText);
+  assert.deepEqual(manifest, {
+    name: 'ことりノート', short_name: 'ことりノート', lang: 'ja', start_url: './', scope: './', id: './',
+    display: 'standalone', orientation: 'portrait', background_color: '#faf6ee', theme_color: '#faf6ee',
+  });
+  assert.deepEqual(icons.map(({ sizes, purpose }) => `${sizes} ${purpose}`).sort(), [
+    '180x180 any', '192x192 any', '512x512 any', '512x512 maskable',
+  ]);
+  assert.match(html, /<link rel="manifest" href="manifest\.webmanifest">/);
+  assert.match(html, /<link rel="apple-touch-icon" href="icons\/apple-touch-icon\.png">/);
+  assert(icons.some(({ src, sizes }) => src === 'icons/apple-touch-icon.png' && sizes === '180x180'));
+  for (const tag of [
+    '<meta name="apple-mobile-web-app-capable" content="yes">',
+    '<meta name="mobile-web-app-capable" content="yes">',
+    '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
+    '<meta name="apple-mobile-web-app-title" content="ことりノート">',
+  ]) assert(html.includes(tag), tag);
+
+  assert.doesNotMatch(html, /\b(?:href|src)\s*=\s*["']\//i);
+  assert.doesNotMatch(manifestText, /:\s*"\//);
+  assert.doesNotMatch(worker, /["'`]\//);
+  const list = worker.match(/const APP_SHELL = (\[[\s\S]*?\]);/);
+  assert(list, 'Service Worker の事前キャッシュ一覧がありません');
+  const shell = JSON.parse(list[1]);
+  for (const path of ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest', ...icons.map(({ src }) => `./${src}`)]) {
+    assert(shell.includes(path), `事前キャッシュに ${path} がありません`);
+  }
+  for (const path of shell) assert(existsSync(join(root, path)), path);
+  for (const { src, sizes, type } of icons) {
+    assert.equal(type, 'image/png');
+    const png = await readFile(join(root, src));
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', src);
+    assert.equal(png.subarray(12, 16).toString('ascii'), 'IHDR', src);
+    assert.equal(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`, sizes, src);
+  }
+  assert.equal(await read('.nojekyll'), '');
+  return shell;
+}
+
+async function servePwa(shell) {
+  const types = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', webmanifest: 'application/manifest+json', png: 'image/png' };
+  const files = new Map();
+  for (const path of [...shell, './sw.js']) {
+    const file = path === './' ? './index.html' : path;
+    files.set(new URL(path, 'http://localhost/kotori-note/').pathname, {
+      type: types[file.split('.').at(-1)], body: await readFile(join(root, file)),
+    });
+  }
+  const server = createServer((request, response) => {
+    const file = files.get(new URL(request.url, 'http://localhost').pathname);
+    if (!file) { response.writeHead(404).end(); return; }
+    response.writeHead(200, { 'Content-Type': file.type, 'Cache-Control': 'no-store' }).end(file.body);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    url: `http://localhost:${server.address().port}/kotori-note/`,
+    close: () => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }),
+  };
+}
+
 async function openBrowser(profile) {
   // The dedicated Edge profile is driven through Chromium's null-delimited debugging pipe.
   const browser = spawn(executable, [
     '--headless=new', '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-sync', '--disable-extensions', '--disable-component-update',
-    '--no-sandbox', `--user-data-dir=${profile}`, 'about:blank',
+    '--no-proxy-server', '--no-sandbox', `--user-data-dir=${profile}`, 'about:blank',
   ], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
   const pending = new Map();
   const listeners = new Map();
@@ -87,7 +155,7 @@ async function openBrowser(profile) {
   }
 }
 
-async function playtest({ send, on }, profile) {
+async function playtest({ send, on }, profile, shell) {
   const errors = [];
   const requests = [];
   let pendingDialog;
@@ -177,6 +245,24 @@ async function playtest({ send, on }, profile) {
   await send('Page.navigate', { url });
   await waitFor(() => evaluate('Boolean(window.__hub) && innerWidth === 390 && devicePixelRatio === 2'), 'file:// のモバイル表示が起動しません');
   assert.equal(await evaluate('document.documentElement.scrollWidth'), 390);
+  for (const [width, height] of [[375, 667], [430, 932]]) {
+    await send('Emulation.setDeviceMetricsOverride', { ...phone, width, height });
+    for (const tab of ['home', 'sns', 'bookmarks', 'diary', 'money']) {
+      await press(`nav-${tab}`);
+      assert.equal(await evaluate('document.documentElement.scrollWidth'), width, `${tab} が ${width}×${height} で横にはみ出す`);
+    }
+    assert(await evaluate(`Array.from(document.querySelectorAll('.nav-button, .heat-day'), (control) => {
+      const { width, height } = control.getBoundingClientRect();
+      return width >= 44 && height >= 44;
+    }).every(Boolean)`), `${width}×${height} のナビゲーションとカレンダーのタップ領域`);
+    await press('money-add');
+    assert(await evaluate(`Array.from(document.querySelectorAll('#sheet input, #sheet select'), (control) =>
+      parseFloat(getComputedStyle(control).fontSize)).every((size) => size >= 16)`), '設定・入力欄のフォントサイズ');
+    assert(await evaluate('document.querySelector("#sheet").scrollWidth === document.querySelector("#sheet").clientWidth'), '入力シートが横にはみ出す');
+    await press('sheet-close');
+  }
+  await send('Emulation.setDeviceMetricsOverride', phone);
+  await press('nav-home');
   const initial = await state();
   const today = initial.schedule[0].date;
   const month = today.slice(0, 7);
@@ -405,6 +491,7 @@ async function playtest({ send, on }, profile) {
 
   await press('nav-home');
   await press('settings-open');
+  assert.match(await content('[data-view="settings"]'), /Safariで開く → 共有ボタンをタップ → 「ホーム画面に追加」/);
   const saved = await state();
   assert.equal(await evaluate('Object.keys(localStorage).join()'), 'kotori-note:v1');
   assert.deepEqual(await evaluate('JSON.parse(localStorage.getItem("kotori-note:v1"))'), saved);
@@ -487,7 +574,7 @@ async function playtest({ send, on }, profile) {
   assert.equal(layout.left, (layout.clientWidth - layout.width) / 2, 'スクロールバーを除いた中央に配置する');
   assert.equal(layout.navLeft, layout.left);
   assert.equal(layout.navBottom, 720);
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: `Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('storage disabled', 'SecurityError'); } });` });
+  const { identifier } = await send('Page.addScriptToEvaluateOnNewDocument', { source: `Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('storage disabled', 'SecurityError'); } });` });
   await send('Page.reload');
   await waitFor(() => exists('.storage-warning'), '一時保存への切り替え案内が出ません');
   assert((await state()).sample);
@@ -498,15 +585,44 @@ async function playtest({ send, on }, profile) {
 
   assert.deepEqual(errors, [], 'ブラウザーのコンソールエラー');
   assert.deepEqual(requests, [], '外部へのHTTP通信');
-  console.log('ことりノートの検証に成功しました。390×844と1280×720の表示、全タブの編集・削除、再読み込み、CSV・JSON、初期化、一時保存、コンソールと通信を確認しました。');
+  await send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+  // Windows の AdGuard が HTTP ページに挿入するローカルの補助リクエストを遮断する。
+  const adGuard = 'http://local.adguard.org/';
+  await send('Network.setBlockedURLs', { urls: [`${adGuard}*`] });
+  const pwa = await servePwa(shell);
+  try {
+    await send('Page.navigate', { url: pwa.url });
+    await waitFor(() => evaluate('Boolean(navigator.serviceWorker?.controller && window.__hub)'), 'Service Worker が有効になりません');
+    assert.equal(await evaluate('navigator.serviceWorker.ready.then((registration) => registration.scope)'), pwa.url);
+    assert.equal(await evaluate('document.querySelector("link[rel=manifest]").href'), `${pwa.url}manifest.webmanifest`);
+    const result = await send('Page.getAppManifest');
+    assert.equal(result.url, `${pwa.url}manifest.webmanifest`);
+    assert.deepEqual(result.errors, []);
+    await press('char-name');
+    await fill('char-name-input', 'オフラインのことり');
+    await press('char-name-save');
+  } finally {
+    await pwa.close();
+  }
+  // The query URL is absent from the cache and exercises the navigation fallback.
+  for (const offlineUrl of [pwa.url, `${pwa.url}?offline=1`]) {
+    await send('Page.navigate', { url: offlineUrl });
+    await waitFor(() => evaluate(`location.href === ${JSON.stringify(offlineUrl)} && Boolean(window.__hub)`), 'オフラインの再起動に失敗しました');
+    assert.equal((await state()).name, 'オフラインのことり');
+    assert.match(await evaluate('getComputedStyle(document.querySelector("#navigation")).position'), /^fixed$/);
+  }
+  assert.deepEqual(errors, [], 'PWAのコンソールエラー');
+  assert.deepEqual(requests.filter((url) => !url.startsWith(adGuard) && new URL(url).origin !== new URL(pwa.url).origin), [], '外部へのHTTP通信');
+  console.log('PWAファイル、サブパス配信とオフラインの再起動、375×667・390×844・430×932と1280×720の表示、全タブの編集・削除、再読み込み、CSV・JSON、初期化、一時保存、コンソールと通信を確認しました。');
 }
 
+const shell = await checkPwaFiles();
 assert(existsSync(executable), `ローカルの Edge が見つかりません: ${executable}`);
 await mkdir(output, { recursive: true });
-const profile = await mkdtemp(join(tmpdir(), 'kotori-note-'));
+const profile = await mkdtemp(join(root, '.kotori-note-test-'));
 try {
   const browser = await openBrowser(profile);
-  try { await playtest(browser, profile); } finally { await browser.close(); }
+  try { await playtest(browser, profile, shell); } finally { await browser.close(); }
 } finally {
   await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
